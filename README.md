@@ -34,7 +34,7 @@ Capture), распределёнными транзакциями и други�
 21. [geo-nearest-matching](#21-geo-nearest-matching) — Redis GEO как производный индекс, atomic claim в PostgreSQL
 22. [server-rate-limiter](#22-server-rate-limiter) — серверный Redis rate limiter, fixed / sliding / token bucket, app-level sharding, Gatling, Grafana
 23. [client-rate-limiter](#23-client-rate-limiter) — клиентский WebClient rate limiter, Redis token bucket, RateLimit-* retry, Gatling, Grafana
-24. [circuit-breaker](#23-circuit-breaker) — count-based circuit breaker, slow-call, изоляция per-command, Gatling, Grafana
+24. [circuit-breaker](#24-circuit-breaker) — count-based circuit breaker, slow-call, изоляция per-command, Gatling, Grafana
 
 ---
 
