@@ -111,4 +111,12 @@ include(
   "circuit-breaker:demo-client-dumb",
   "circuit-breaker:demo-client-guarded",
   "circuit-breaker:scripts:gatling",
+
+  "device-to-device-relay:ws-event-model",
+  "device-to-device-relay:ws-gateway",
+  "device-to-device-relay:event-bridge",
+  "device-to-device-relay:event-sender-starter",
+  "device-to-device-relay:event-consumer-starter",
+  "device-to-device-relay:relay-model",
+  "device-to-device-relay:relay-service",
 )

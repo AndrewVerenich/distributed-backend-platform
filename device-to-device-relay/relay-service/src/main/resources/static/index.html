@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>device-to-device-relay demo</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #1a2332;
+      --line: #2c3b52;
+      --text: #e7eef8;
+      --muted: #8fa3bf;
+      --accent: #3d9cfd;
+      --ok: #3ecf8e;
+      --warn: #f0b429;
+      --bad: #f07178;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+      background: radial-gradient(1200px 600px at 10% -10%, #1b2a44, var(--bg));
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      padding: 1.25rem 1.5rem 0.5rem;
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+    header h1 { margin: 0 0 0.35rem; font-size: 1.4rem; letter-spacing: 0.02em; }
+    header p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+      max-width: 1200px;
+      margin: 1rem auto 2rem;
+      padding: 0 1rem;
+    }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+    .device {
+      background: color-mix(in srgb, var(--panel) 92%, black);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      min-height: 640px;
+    }
+    .device h2 { margin: 0; font-size: 1.05rem; }
+    .meta { color: var(--muted); font-size: 0.82rem; font-family: ui-monospace, monospace; }
+    .row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+    button, select, input {
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: #121925;
+      color: var(--text);
+      padding: 0.45rem 0.7rem;
+      font: inherit;
+    }
+    button {
+      background: linear-gradient(180deg, #2b6cb0, #1f4e86);
+      border-color: #3b7cc4;
+      cursor: pointer;
+    }
+    button.secondary { background: #243044; border-color: var(--line); }
+    button.ok { background: linear-gradient(180deg, #2f9e6b, #217a52); border-color: #3ecf8e; }
+    button.bad { background: linear-gradient(180deg, #b4454d, #8d3038); border-color: #f07178; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .status { font-size: 0.85rem; }
+    .status.on { color: var(--ok); }
+    .status.off { color: var(--bad); }
+    .card {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 0.75rem;
+      background: #121925;
+    }
+    .card h3 { margin: 0 0 0.5rem; font-size: 0.92rem; color: var(--accent); }
+    .log {
+      flex: 1;
+      overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      background: #0c1118;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      padding: 0.6rem;
+      white-space: pre-wrap;
+      min-height: 160px;
+    }
+    .slides {
+      height: 180px;
+      border-radius: 10px;
+      border: 1px dashed var(--line);
+      display: grid;
+      place-items: center;
+      font-size: 1.4rem;
+      font-weight: 600;
+      background: linear-gradient(135deg, #1d2b44, #142033);
+    }
+    .challenge {
+      border-left: 3px solid var(--warn);
+      padding-left: 0.6rem;
+      margin-top: 0.4rem;
+    }
+  </style>
+</head>
+<body>
+<header>
+  <h1>device-to-device-relay</h1>
+  <p>Two browser tabs act as Device A and Device B for the same user. Demo 1: two-factor approve. Demo 2: companion remote.</p>
+</header>
+<div class="grid">
+  <section class="device" id="panel-a"></section>
+  <section class="device" id="panel-b"></section>
+</div>
+<script>
+const DEMO_JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOjEyMywic3ViIjoiMTIzIiwiaWF0IjoxNzk1ODkzMDQyLCJleHAiOjE5NTM1NzMwNDJ9.hnDqLJje1IhzH0SnxSl1i9JaV8dKoHjMMz6o9SlG4AE";
+const USER_ID = 123;
+const API = "";
+const WS_BASE = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/channels`;
+
+const SLIDES = ["Alpine lake", "Night city", "Desert road", "Forest cabin", "Harbor dawn"];
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  Object.entries(attrs).forEach(([k, v]) => {
+    if (k === "className") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+    else node.setAttribute(k, v);
+  });
+  children.forEach((c) => node.append(c));
+  return node;
+}
+
+function createDevice(root, label, deviceId, deviceName) {
+  const state = {
+    deviceId,
+    deviceName,
+    ws: null,
+    connected: false,
+    lastGrant: null,
+    lastChallenge: null,
+    slideIndex: 0,
+    role: label === "Device A" ? "VIEWER" : "REMOTE",
+    sessionId: "demo-session",
+  };
+
+  const status = el("span", { className: "status off", text: "disconnected" });
+  const logBox = el("div", { className: "log" });
+  const slides = el("div", { className: "slides", text: SLIDES[0] });
+  const challengeBox = el("div", { className: "challenge", text: "No pending challenge" });
+  const grantBox = el("div", { className: "meta", text: "grant: —" });
+
+  function log(msg) {
+    const ts = new Date().toISOString().slice(11, 19);
+    logBox.textContent = `[${ts}] ${msg}\n` + logBox.textContent;
+  }
+
+  async function api(path, body, method = "POST") {
+    const res = await fetch(`${API}${path}`, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let data;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!res.ok) throw new Error(typeof data === "string" ? data : JSON.stringify(data));
+    return data;
+  }
+
+  function connect() {
+    if (state.ws) state.ws.close();
+    const url = `${WS_BASE}?token=${encodeURIComponent(DEMO_JWT)}&deviceId=${encodeURIComponent(state.deviceId)}&deviceName=${encodeURIComponent(state.deviceName)}`;
+    const ws = new WebSocket(url);
+    state.ws = ws;
+    ws.onopen = () => {
+      state.connected = true;
+      status.className = "status on";
+      status.textContent = "connected";
+      log("WS open");
+      setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ target: "SYSTEM", type: "PING", payload: {} }));
+        }
+      }, 20000);
+    };
+    ws.onclose = () => {
+      state.connected = false;
+      status.className = "status off";
+      status.textContent = "disconnected";
+      log("WS closed");
+    };
+    ws.onerror = () => log("WS error");
+    ws.onmessage = (ev) => {
+      log(`← ${ev.data}`);
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "approve.challenge") {
+        state.lastChallenge = msg.payload;
+        challengeBox.textContent = `Challenge ${msg.payload.challengeId}\n${msg.payload.summary}\nrequirePin=${msg.payload.requirePin}`;
+      }
+      if (msg.type === "approve.result") {
+        if (msg.payload.grantToken) {
+          state.lastGrant = msg.payload.grantToken;
+          grantBox.textContent = `grant: ${state.lastGrant}`;
+        }
+        challengeBox.textContent = `Result: ${msg.payload.status}`;
+      }
+      if (msg.type === "companion.command" && state.role === "VIEWER") {
+        applyCommand(msg.payload?.command, msg.payload?.value);
+      }
+    };
+  }
+
+  function sendDomain(type, payload) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      log("WS not connected");
+      return;
+    }
+    const body = { target: "DOMAIN", type, payload };
+    state.ws.send(JSON.stringify(body));
+    log(`→ ${JSON.stringify(body)}`);
+  }
+
+  function applyCommand(command, value) {
+    if (command === "NEXT") state.slideIndex = (state.slideIndex + 1) % SLIDES.length;
+    if (command === "PREV") state.slideIndex = (state.slideIndex - 1 + SLIDES.length) % SLIDES.length;
+    if (command === "SELECT" && value != null) state.slideIndex = Number(value) % SLIDES.length;
+    slides.textContent = `${state.slideIndex + 1}. ${SLIDES[state.slideIndex]}`;
+    log(`companion apply ${command}`);
+  }
+
+  const connectBtn = el("button", { text: "Connect WS", onClick: connect });
+  const refreshDevices = el("button", {
+    className: "secondary", text: "Refresh devices", onClick: async () => {
+      try {
+        const devices = await api(`/api/devices/${USER_ID}`, null, "GET");
+        log(`devices: ${JSON.stringify(devices)}`);
+      } catch (e) { log(`devices error: ${e.message}`); }
+    }
+  });
+
+  const requestApprove = el("button", {
+    text: "Request two-factor approve", onClick: async () => {
+      try {
+        const data = await api("/api/approve/challenges", {
+          userId: USER_ID,
+          initiatorDeviceId: state.deviceId,
+          actionType: "PAYMENT",
+          summary: "Pay 100.00 USD to Merchant X",
+          ttlSeconds: 60,
+          requirePin: true,
+          idempotencyKey: crypto.randomUUID(),
+        });
+        log(`challenge created: ${JSON.stringify(data)}`);
+        challengeBox.textContent = `Waiting approve for ${data.challengeId}`;
+      } catch (e) { log(`create error: ${e.message}`); }
+    }
+  });
+
+  const approveBtn = el("button", {
+    className: "ok", text: "Approve (PIN 1234)", onClick: async () => {
+      const id = state.lastChallenge?.challengeId;
+      if (!id) return log("no challenge on this device");
+      try {
+        const data = await api(`/api/approve/challenges/${id}/decision`, {
+          deviceId: state.deviceId,
+          decision: "APPROVED",
+          pin: "1234",
+        });
+        log(`decision: ${JSON.stringify(data)}`);
+      } catch (e) { log(`decision error: ${e.message}`); }
+    }
+  });
+
+  const denyBtn = el("button", {
+    className: "bad", text: "Deny", onClick: async () => {
+      const id = state.lastChallenge?.challengeId;
+      if (!id) return log("no challenge on this device");
+      try {
+        const data = await api(`/api/approve/challenges/${id}/decision`, {
+          deviceId: state.deviceId,
+          decision: "DENIED",
+        });
+        log(`decision: ${JSON.stringify(data)}`);
+      } catch (e) { log(`decision error: ${e.message}`); }
+    }
+  });
+
+  const completeBtn = el("button", {
+    text: "Complete action with grant", onClick: async () => {
+      if (!state.lastGrant) return log("no grant yet");
+      try {
+        const data = await api("/api/approve/complete", {
+          userId: USER_ID,
+          grantToken: state.lastGrant,
+          actionType: "PAYMENT",
+        });
+        log(`complete: ${JSON.stringify(data)}`);
+        state.lastGrant = null;
+        grantBox.textContent = "grant: —";
+      } catch (e) { log(`complete error: ${e.message}`); }
+    }
+  });
+
+  const declareBtn = el("button", {
+    className: "secondary", text: `Declare ${state.role}`, onClick: async () => {
+      try {
+        const data = await api("/api/companion/declare", {
+          userId: USER_ID,
+          deviceId: state.deviceId,
+          sessionId: state.sessionId,
+          role: state.role,
+          deviceName: state.deviceName,
+        });
+        log(`declare: ${JSON.stringify(data)}`);
+      } catch (e) { log(`declare error: ${e.message}`); }
+    }
+  });
+
+  const prevBtn = el("button", {
+    className: "secondary", text: "Prev", onClick: async () => {
+      try {
+        await api("/api/companion/command", {
+          userId: USER_ID,
+          deviceId: state.deviceId,
+          sessionId: state.sessionId,
+          command: "PREV",
+        });
+      } catch (e) { log(`command error: ${e.message}`); }
+    }
+  });
+  const nextBtn = el("button", {
+    className: "secondary", text: "Next", onClick: async () => {
+      try {
+        await api("/api/companion/command", {
+          userId: USER_ID,
+          deviceId: state.deviceId,
+          sessionId: state.sessionId,
+          command: "NEXT",
+        });
+      } catch (e) { log(`command error: ${e.message}`); }
+    }
+  });
+
+  root.append(
+    el("h2", { text: label }),
+    el("div", { className: "meta", text: `deviceId=${deviceId} · ${deviceName}` }),
+    el("div", { className: "row" }, [connectBtn, refreshDevices, status]),
+    el("div", { className: "card" }, [
+      el("h3", { text: "Demo 1 · Two-factor approve" }),
+      el("div", { className: "row" }, [requestApprove, approveBtn, denyBtn, completeBtn]),
+      challengeBox,
+      grantBox,
+    ]),
+    el("div", { className: "card" }, [
+      el("h3", { text: "Demo 2 · Companion remote" }),
+      el("div", { className: "row" }, [declareBtn, prevBtn, nextBtn]),
+      slides,
+      el("div", { className: "meta", text: `role=${state.role} · session=${state.sessionId}` }),
+    ]),
+    el("div", { className: "card" }, [
+      el("h3", { text: "Event log" }),
+      logBox,
+    ]),
+  );
+}
+
+createDevice(document.getElementById("panel-a"), "Device A", "device-a", "Desktop");
+createDevice(document.getElementById("panel-b"), "Device B", "device-b", "Phone");
+</script>
+</body>
+</html>

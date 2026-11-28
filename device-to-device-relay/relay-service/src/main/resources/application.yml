@@ -1,0 +1,41 @@
+server:
+  port: 8090
+user:
+  subscription:
+    prefix: USER_SUBSCRIPTION
+device:
+  presence:
+    prefix: ddr:presence
+approve:
+  demo-pin: "1234"
+  default-ttl-seconds: 60
+spring:
+  data:
+    redis:
+      host: localhost
+      port: 6379
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      properties:
+        spring.json.add.type.headers: false
+    listener:
+      ack-mode: manual
+    properties:
+      spring.json.add.type.headers: false
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+client:
+  notification:
+    consumer:
+      enabled: true
+      topics: approve.decision,companion.command,companion.declare
+      group-id: relay-service
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus,metrics

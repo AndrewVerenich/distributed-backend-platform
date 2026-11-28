@@ -35,6 +35,7 @@ Capture), распределёнными транзакциями и други�
 22. [server-rate-limiter](#22-server-rate-limiter) — серверный Redis rate limiter, fixed / sliding / token bucket, app-level sharding, Gatling, Grafana
 23. [client-rate-limiter](#23-client-rate-limiter) — клиентский WebClient rate limiter, Redis token bucket, RateLimit-* retry, Gatling, Grafana
 24. [circuit-breaker](#24-circuit-breaker) — count-based circuit breaker, slow-call, изоляция per-command, Gatling, Grafana
+25. [device-to-device-relay](#25-device-to-device-relay) — device-to-device WebSocket relay, two-factor approve, companion remote
 
 ---
 
@@ -511,3 +512,20 @@ Count-based circuit breaker с нуля: состояния видны в код
 - WebClient / Reactor Netty
 - Micrometer / Prometheus / Grafana
 - Docker Compose / Gatling
+
+---
+
+### 25. [device-to-device-relay](./device-to-device-relay/README.md)
+Device-to-device relay: сессии одного userId адресуют друг друга по deviceId. Демо — two-factor approve и companion remote.
+
+**Описание:**
+- Self-contained WebSocket стек (gateway + Kafka/Redis bridge) с presence и targeting (`targetDeviceIds` / `excludeDeviceIds`).
+- Two-factor approve: challenge на другое устройство, PIN, one-shot opaque grant (`GETDEL`).
+- Companion remote: VIEWER/REMOTE роли, SIGNAL-команды только на viewer.
+- Demo UI на две панели Device A/B за nginx.
+
+**Стек:**
+- Kotlin / Java 21
+- Spring Boot 3 (WebFlux)
+- Kafka / Redis
+- nginx / Docker Compose
