@@ -22,52 +22,6 @@ load-shedding
   Стек: Kotlin / Spring Boot 3 (WebFlux) / Micrometer / Prometheus / Grafana /
   Docker Compose.
 
-client-rate-limiter
-  Вторая сторона контракта server-rate-limiter. Сервер уже режет входящих и отдаёт 429 +
-  Retry-After / X-RateLimit-*. Здесь клиент сам держит обещанную скорость и не
-  устраивает retry-storm, когда ему уже сказали подождать.
-
-  Стартер client-rate-limiter-starter, фильтр на WebClient. Три части, которых нет
-  в серверном проекте:
-    - локальный бюджет на исходящий вызов; при 429 читает Retry-After и
-      X-RateLimit-Remaining и не долбит зависимость сразу;
-    - общий бюджет на несколько инстансов клиента через Redis. Ключ — downstream,
-      не userId. Иначе N подов по limit каждый снова упираются в сервер;
-    - метрики sent / held / got_429.
-
-  Демо на уже готовом server-rate-limiter API, два режима на одном сценарии: голый WebClient
-  против клиентского лимитера. Grafana: без клиента серверные reject растут, с клиентом
-  исходящий RPS садится на квоту и 429 почти пропадают.
-
-  In-memory token bucket в одном процессе отдельно не делаем — это Resilience4j.
-  Не client-request-deduplicator (кэш ответа), не waiting room (очередь), не
-  load shedding (отказ своим входящим), не circuit breaker (зависимость больна).
-  Здесь клиент выполняет чужой лимит до повторного 429.
-
-  Стек: Kotlin / Spring Boot 3 (WebFlux) / WebClient filter / Redis /
-  переиспользование server-rate-limiter demo / Micrometer / Prometheus / Grafana /
-  Docker Compose / Gatling.
-
-circuit-breaker-from-scratch
-  Resilience4j в bff-gateway закрывает зависимость как библиотека. Здесь — свой автомат
-  с нуля, чтобы были видны состояния и пороги:
-
-    Closed → (error ratio / slow-call порог за окно) → Open
-    Open → (все вызовы fail-fast, 503) → через waitDuration → Half-open
-    Half-open → пробный бюджет: успехи → Closed, снова ошибки → Open
-
-  Отдельно slow-call: ответ 200 за 2s — тоже failure для breaker'а, иначе «живая,
-  но мёртвая» зависимость не откроет цепь. Изоляция per-command / per-host, чтобы
-  один медленный payment не закрыл catalog.
-
-  Демо: зависимость с controllable latency/error. Без breaker — каскад, свои потоки
-  и p99 убиты. С breaker — быстрый fail, зависимость «лежит», сервис отвечает.
-  Grafana: state over time, reject rate, slow-call rate. Контрапункт load-shedding:
-  shedding защищает себя от входящих, breaker — себя от исходящих к больной зависимости.
-
-  Стек: Kotlin / Spring Boot 3 (WebFlux) / WebClient filter / Micrometer / Prometheus /
-  Grafana / Docker Compose.
-
 idempotency-key
   Контракт границы HTTP для одной мутации, не общий exactly-once на всю обработку.
   Клиент сам выбирает ключ операции и шлёт его в заголовке Idempotency-Key. Сервер
