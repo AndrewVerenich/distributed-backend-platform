@@ -198,3 +198,62 @@ webhook-dispatcher
 
   Стек: Kotlin / Spring Boot 3 (WebFlux, R2DBC) / PostgreSQL / Debezium /
   Kafka / Micrometer / Prometheus / Grafana / Docker Compose.
+
+device-to-device-relay
+  Device-to-device relay поверх websocket-gateway: сессии одного userId
+  адресуют друг друга по deviceId, а не только получают broadcast на
+  USER_SUBSCRIPTION:{userId}. Gateway остаётся транспортом; новый проект —
+  fabric маршрутизации + демо поверх одного Envelope-протокола.
+
+  Проблема, которой нет в websocket-gateway: нет device identity, presence
+  и targeted delivery. Sensitive action и companion-UX требуют «отправить
+  на другое онлайн-устройство», exclude initiator, correlation и TTL.
+  Это не чат между юзерами и не offline inbox — только online devices
+  одного аккаунта, маленькие JSON payload / opaque tickets.
+
+  Ядро:
+    - handshake/session: deviceId (+ meta: platform, name, trusted);
+    - presence в Redis: кто онлайн, lastSeen, heartbeat через WS ping;
+    - Envelope: pattern, fromDeviceId, toDeviceId | broadcastExcept,
+      type, payload, correlationId, ttl;
+    - patterns: SIGNAL (fire-and-forget), REQUEST_RESPONSE (correlation +
+      timeout), HANDOFF (one-shot intent/ticket);
+    - опциональный device-channel или фильтр на сессии gateway
+      (targetDeviceIds / excludeDeviceIds). v1 допустим client-side
+      filter по exclude; v2 — чистый device routing в Redis.
+
+  Демо 1 — two-factor approve:
+    Device A инициирует sensitive action и шлёт на Device B запрос на
+    подтверждение (out-of-band второй фактор: possession + presence).
+    Не замена TOTP, а push-approve канал: действие нельзя завершить
+    на одном устройстве.
+      A → create challenge (actionType, summary, initiatorDeviceId, TTL)
+      server → B: approve.challenge (не слать initiator'у)
+      B → server: approve.decision APPROVED | DENIED
+      server → A: approve.result + one-shot grantToken (opaque GETDEL)
+    Pending state в Redis, статусы PENDING → APPROVED|DENIED|EXPIRED|
+    CANCELLED. Approve только с другого deviceId того же userId.
+    Повторный decision — no-op. Нет онлайн-устройств →
+    NO_DEVICE_AVAILABLE (место под fallback на TOTP позже).
+    Опционально: PIN/TOTP на B перед Approve — усиление того же демо.
+    Domain retry action только с consumeGrant(grantToken).
+
+  Демо 2 — companion remote:
+    Тот же relay, pattern SIGNAL. Одно устройство VIEWER (desktop),
+    другое REMOTE (phone): next/prev/select по sessionId.
+    Presence: remote видит, что viewer online; команды без viewer
+    отвергаются. Rate limit на SIGNAL. Демо-контент — карусель /
+    слайды / gallery, без стриминга медиа.
+
+  Не messaging platform, не file transfer, не multi-user collab.
+  Handoff («open on other device») и session take-over — кандидаты
+  на v2 поверх того же Envelope.
+
+  Модули: relay-model, relay-service (+ presence/routing), relay-starter,
+  лёгкое расширение websocket-gateway (deviceId + presence + targeting),
+  two-factor-approve demo, companion-remote demo; опционально web UI
+  на две вкладки как Device A/B.
+
+  Стек: Kotlin / Spring Boot 3 (WebFlux) / переиспользование
+  websocket-gateway + client-notification starters / Redis (presence,
+  pending, grants) / Kafka (domain events) / Micrometer / Docker Compose.
