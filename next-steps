@@ -211,3 +211,110 @@ device-to-device-relay
   Стек: Kotlin / Spring Boot 3 (WebFlux) / переиспользование
   websocket-gateway + client-notification starters / Redis (presence,
   pending, grants) / Kafka (domain events) / Micrometer / Docker Compose.
+
+kafka-consumer-starter
+  Opinionated Spring Kafka consumer runtime для портфолио: закрывает типичные
+  прод-грабли консьюмера одним контрактом, а не тонкой обёрткой над
+  @RetryableTopic. Не ещё один YAML-стартер — библиотека + examples + ADR,
+  где новый сервис за 30–60 минут получает retry / DLQ / idempotency / schema
+  / metrics из коробки.
+
+  Зафиксированные решения:
+    - Inbox — PostgreSQL, дженерик SPI + дефолтная JDBC-реализация.
+      Ключ идемпотентности (eventId / SpEL) уникален в рамках consumer group
+      (или явного consumerName). Business handler + mark inbox processed —
+      в одной локальной TX; commit Kafka offset только после успешной TX.
+      Redelivery после rebalance / crash безопасен: duplicate → skip.
+    - Outbox в этот проект не входит: уже есть transactional-outbox-engine;
+      пример может опционально показать стыковку, но relay/таблицы outbox
+      здесь не реализуем.
+    - Схемы — Avro + Confluent Schema Registry в docker-compose,
+      compatibility BACKWARD по умолчанию. Deserialize fail → сразу DLQ
+      с reason DESERIALIZATION (poison), без retry-loop.
+    - Multi-tenant headers — сознательно out of scope (мало интересных
+      аспектов сверх копирования headers и MDC).
+    - Graceful shutdown / rebalance-safe — делаем по возможности: safe
+      defaults, manual ack после успеха, drain на stop, метрики rebalance;
+      глубокий per-partition in-flight tracking не в v1.
+
+  Ядро (обязательные 6 пунктов):
+    1) Consumer contract — аннотация/DSL: topic, group, concurrency,
+       idempotency key, retry policy, DLQ mapping. Один стиль на все сервисы.
+    2) Retry model first-class — non-blocking retry topics: какие ошибки
+       retryable, backoff, отдельный retry-topic на attempt, headers
+       (retry-count, original-topic, exception-class/message), переход в DLQ
+       с причиной. Не blocking sleep на listener thread.
+    3) DLQ — отдельный топик, сохранение headers + reason; операционный
+       путь хотя бы описан (replay — example/docs, не обязательно UI).
+    4) Idempotency — InboxStore SPI, defaultJdbcInboxStore (PostgreSQL).
+       Таблица: consumer_name, idempotency_key, status, processed_at,
+       optional payload hash. TTL/cleanup — конфиг + простой sweeper или
+       SQL retention в docs.
+    5) Observability — Micrometer: process success/fail, retry count, DLQ
+       rate, inbox hits (duplicate), deserialize errors, rebalance
+       assigned/revoked; structured logs + correlation id из headers
+       (если есть) / генерация.
+    6) Reference apps — минимум два сценария в examples/:
+         a) happy path + duplicate redelivery → один эффект (inbox);
+         b) poison / business fail → retry → DLQ;
+         плюс schema v1 producer → v2 consumer (BACKWARD).
+
+  Поток сообщения:
+    Avro decode (fail → DLQ)
+      → inbox check (duplicate → skip + ack)
+      → handler в TX + mark inbox processed
+      → ack offset (только при успехе; при shutdown/revoke — не коммитить
+        незавершённое)
+      → на retryable fail → retry topic с propagated headers
+      → exhausted → DLQ
+
+  Graceful shutdown / rebalance (best-effort scope):
+    - Ack mode: MANUAL после успешной TX/inbox (BATCH не в v1).
+    - Defaults: listener shutdown-timeout согласован с worst-case handler;
+      документация по max.poll.interval.ms vs batch processing time.
+    - Stop: pause → drain in-flight → stop main + retry + dlt listeners.
+    - Rebalance: логи + метрики revoked/assigned; опираемся на inbox как
+      защиту от double effect, без сложного partition-state store.
+    - Chaos в example/docs: kill mid-processing → ровно один бизнес-эффект.
+
+  Schema evolution:
+    - Один стек: Avro + Schema Registry (Confluent в compose).
+    - Subject strategy — TopicName (default), зафиксировать в ADR.
+    - BACKWARD: пример additive field optional; breaking change →
+      показать падение совместимости на registry / DLQ на старом consumer
+      при необходимости.
+    - MessageCodec / deserializer pluggable, но второй формат (JSON Schema /
+      Protobuf) не в scope v1.
+
+  Модули (предварительно):
+    kafka-consumer-starter          — auto-config, аннотации, error handler,
+                                      retry/DLQ wiring, metrics, shutdown hooks
+    kafka-consumer-inbox-jdbc       — PostgreSQL InboxStore + schema migration
+                                      (Flyway/Liquibase или schema.sql)
+    kafka-consumer-avro             — Avro serde + Schema Registry integration
+    examples/demo-consumer-service  — reference app + docker-compose
+                                      (Kafka, Schema Registry, Postgres,
+                                      Prometheus/Grafana optional)
+    docs/ADR                        — почему retry-topics, почему inbox в PG,
+                                      почему не EOS Kafka TX по умолчанию,
+                                      почему outbox вынесен
+
+  Фазы:
+    v0.1 — contract + non-blocking retry + DLQ + JDBC inbox + manual ack
+           + базовые metrics + demo happy/duplicate/poison
+    v0.2 — Avro + Schema Registry (BACKWARD) + serialize/deserialize fail → DLQ
+           + schema evolution example (v1→v2)
+    v0.3 — shutdown drain + rebalance metrics + chaos note/test;
+           полировка defaults и README «подключить за час»
+
+  Не делаем в этом проекте:
+    - outbox / outbox-relay (есть transactional-outbox-engine)
+    - multi-tenant routing / per-tenant DLQ
+    - свой schema registry
+    - Redis inbox как default (при желании позже opt-in с оговоркой
+      non-atomic wrt PG business TX)
+    - Kafka transactions / EOS как default
+    - UI для DLQ replay
+
+  Стек: Kotlin / Spring Boot 3 / Spring Kafka / Avro / Confluent Schema
+  Registry / PostgreSQL / Micrometer / Docker Compose / Testcontainers.
