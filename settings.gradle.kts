@@ -105,4 +105,10 @@ include(
   "client-rate-limiter:demo-client-smart",
   "client-rate-limiter:demo-client-dumb",
   "client-rate-limiter:scripts:gatling",
+
+  "circuit-breaker:circuit-breaker-starter",
+  "circuit-breaker:demo-dependency",
+  "circuit-breaker:demo-client-dumb",
+  "circuit-breaker:demo-client-guarded",
+  "circuit-breaker:scripts:gatling",
 )

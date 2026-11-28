@@ -34,6 +34,7 @@ Capture), распределёнными транзакциями и други�
 21. [geo-nearest-matching](#21-geo-nearest-matching) — Redis GEO как производный индекс, atomic claim в PostgreSQL
 22. [server-rate-limiter](#22-server-rate-limiter) — серверный Redis rate limiter, fixed / sliding / token bucket, app-level sharding, Gatling, Grafana
 23. [client-rate-limiter](#23-client-rate-limiter) — клиентский WebClient rate limiter, Redis token bucket, RateLimit-* retry, Gatling, Grafana
+24. [circuit-breaker](#23-circuit-breaker) — count-based circuit breaker, slow-call, изоляция per-command, Gatling, Grafana
 
 ---
 
@@ -491,5 +492,22 @@ Per-key rate limit на входе: алгоритм, лимиты и прави
 - Kotlin / Java 21
 - Spring Boot 3 (WebFlux)
 - Spring Data Redis (Reactive) + Lua
+- Micrometer / Prometheus / Grafana
+- Docker Compose / Gatling
+
+---
+
+### 24. [circuit-breaker](./circuit-breaker/README.md)
+Count-based circuit breaker с нуля: состояния видны в коде и на Grafana.
+
+**Описание:**
+- `circuit-breaker-starter`: Closed → Open → Half-open, count-based окно, slow-call, пробный бюджет half-open, WebClient filter по имени команды.
+- Демо: зависимость с controllable latency/error; dumb-клиент с общим пулом (каскад на catalog) vs guarded с двумя пулами и двумя breaker'ами.
+- Gatling: cascade / isolated / side-by-side / error-trip. Grafana: state, reject/slow rate, browse p99 dumb vs guarded, pending acquire.
+
+**Стек:**
+- Kotlin / Java 21
+- Spring Boot 3 (WebFlux)
+- WebClient / Reactor Netty
 - Micrometer / Prometheus / Grafana
 - Docker Compose / Gatling
