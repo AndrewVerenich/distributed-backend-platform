@@ -33,7 +33,7 @@ Capture), распределёнными транзакциями и други�
 20. [fifo-waiting-room](#20-fifo-waiting-room) — FIFO virtual waiting room, opaque Redis ticket, admission rate
 21. [geo-nearest-matching](#21-geo-nearest-matching) — Redis GEO как производный индекс, atomic claim в PostgreSQL
 22. [server-rate-limiter](#22-server-rate-limiter) — серверный Redis rate limiter, fixed / sliding / token bucket, app-level sharding, Gatling, Grafana
-23. [circuit-breaker](#23-circuit-breaker) — свой count-based circuit breaker, slow-call, изоляция per-command, Gatling, Grafana
+23. [circuit-breaker](#23-circuit-breaker) — count-based circuit breaker, slow-call, изоляция per-command, Gatling, Grafana
 
 ---
 
@@ -480,7 +480,7 @@ Per-key rate limit на входе: алгоритм, лимиты и прави
 ---
 
 ### 23. [circuit-breaker](./circuit-breaker/README.md)
-Свой count-based circuit breaker с нуля: состояния видны в коде и на Grafana, не только как обёртка над Resilience4j.
+Count-based circuit breaker с нуля: состояния видны в коде и на Grafana.
 
 **Описание:**
 - `circuit-breaker-starter`: Closed → Open → Half-open, count-based окно, slow-call, пробный бюджет half-open, WebClient filter по имени команды.

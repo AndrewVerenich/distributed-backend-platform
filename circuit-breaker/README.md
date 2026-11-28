@@ -2,20 +2,35 @@
 
 ## Проблема
 
-Resilience4j в `bff-gateway` закрывает больную зависимость как библиотека. Снаружи видно fallback и метрики, но не сам автомат: когда окно считает slow-call, сколько проб выпускает half-open, почему один медленный payment не должен ронять catalog.
+Сервис вызывает несколько downstream по HTTP — например, payment на checkout и catalog на browse. Пока зависимости отвечают быстро, исходящие вызовы дешёвые. Как только одна из них начинает отдавать 5xx или отвечать с latency в секунды, наивный клиент продолжает слать запросы в полном объёме. Дальше типичны четыре эффекта.
 
-Без breaker'а на исходящих вызовах картина ещё жёстче. В WebFlux нет «пула потоков, который кончился» — есть **connection pool**. Checkout держит все слоты на медленном payment, browse к живому catalog стоит в pending acquire, p99 своей ручки раздувается. Зависимость «лежит медленно», а сервис отвечает всем плохо.
+**Каскад на себя через connection pool.** В WebFlux узкий ресурс исходящих вызовов — не пул потоков, а connection pool: слот занят, пока ответ не получен. Checkout на медленном payment занимает все свободные соединения. Browse к здоровому catalog встаёт в pending acquire и наследует ту же latency, хотя catalog отвечает за миллисекунды. Одна больная зависимость деградирует соседние сценарии через общий ресурс клиента.
+
+**Добивание уже деградировавшей зависимости.** Пока payment не справляется, клиент продолжает слать в него полный RPS. Очередь на стороне зависимости растёт, latency растёт ещё сильнее. В момент, когда нагрузку нужно снизить, она не снижается. Fail-fast на исходящем пути уменьшает давление на downstream и ускоряет восстановление.
+
+**Медленный успешный ответ.** HTTP 200 за 3s формально не ошибка, но по эффекту близок к таймауту: слот пула занят, in-flight растёт, соседние ручки ждут. Если breaker учитывает только коды ответа и исключения, такой режим не откроет цепь. Нужен отдельный критерий slow-call: длительность выше порога — тоже failure для автомата.
+
+**Отсутствие изоляции между командами.** Общий breaker или общий пул на весь хост связывает судьбу зависимостей. Open на payment перестаёт пускать и catalog, хотя catalog здоров. Решение об открытии цепи должно приниматься per-command, а пулы — не делиться между независимыми исходящими путями.
+
+Нужен автомат на исходящем вызове: после порога ошибок или slow-call — локальный fail-fast без похода вниз; после паузы — ограниченный пробный трафик; изоляция по команде, чтобы деградация одной зависимости не топила соседнюю.
 
 ## Решение
 
-Свой count-based circuit breaker в `circuit-breaker-starter` и демо из двух клиентов на одну зависимость:
+**circuit-breaker-starter** — count-based circuit breaker на WebClient. Автомат реализован явно: sliding window последних вызовов, пороги failure rate и slow-call rate, состояния Closed / Open / Half-open, бюджет проб в half-open. Переходы и пороги видны в коде и в метриках.
 
-| Клиент | Пул | Breaker | Что видно под slow payment |
-|---|---|---|---|
-| `demo-client-dumb` | один на payment+catalog, max 4 | нет | browse p99 растёт вместе с checkout |
-| `demo-client-guarded` | два пула + два автомата | да | checkout → 503 после Open, browse остаётся быстрым |
+Путь одного запроса:
 
-Контрапункт к `load-shedding` из next-steps: shedding защищает себя от **входящих**, breaker — себя от **исходящих** к больной зависимости. Контрапункт к Resilience4j в BFF: те же пороги, видные кишки.
+1. Перед exchange — `tryAcquire` у breaker'а команды.
+2. Open (или half-open без свободного бюджета) → сразу 503, downstream не вызывается, слот пула не занимается.
+3. Иначе — exchange; по HTTP-статусу / ошибке сети / длительности пишется исход в окно.
+4. При `calls >= minimum` и (failure rate **или** slow-call rate ≥ порога) → Open. Через `waitDuration` следующий acquire переводит в Half-open и выпускает до N проб. Порог по результатам проб: ниже — Closed и сброс окна, иначе — снова Open.
+
+Демо сравнивает два клиента на одной зависимости (`payment` + `catalog`, режим latencies/ошибок переключается через `POST /control`):
+
+| Клиент | Устройство | При slow payment |
+|---|---|---|
+| `demo-client-dumb` | один connection pool на payment и catalog, без breaker | checkout удерживает слоты; browse к живому catalog деградирует |
+| `demo-client-guarded` | отдельный пул и отдельный breaker на команду | после Open checkout → 503 за миллисекунды; browse остаётся быстрым |
 
 ```mermaid
 flowchart LR
@@ -33,6 +48,8 @@ flowchart LR
   dumb --> prom
 ```
 
+На одном и том же slow payment слева виден каскад через общий пул, справа — fail-fast на больной команде и изолированный здоровый путь. На Grafana: browse p99 dumb vs guarded, state breaker'а payment, reject / slow-call rate, pending acquire.
+
 ## Автомат
 
 ```
@@ -42,27 +59,25 @@ Half-open → N проб: ниже порогов → Closed (окно сбро�
           → иначе → Open (waitDuration заново)
 ```
 
-Правила по умолчанию — как в BFF, плюс slow-call:
+| Параметр | Значение | Назначение |
+|---|---|---|
+| `slidingWindowSize` | 10 | размер count-based окна |
+| `minimumNumberOfCalls` | 5 | минимум выборок до решения об Open |
+| `failureRateThreshold` | 50% | порог доли failures |
+| `slowCallRateThreshold` | 50% | порог доли slow-call |
+| `slowCallDuration` | 2s | порог длительности slow-call |
+| `waitDurationInOpenState` | 5s | пауза Open → Half-open |
+| `permittedNumberOfCallsInHalfOpenState` | 3 | бюджет проб в Half-open |
 
-| Параметр | Значение |
-|---|---|
-| `slidingWindowSize` | 10 |
-| `minimumNumberOfCalls` | 5 |
-| `failureRateThreshold` | 50% |
-| `slowCallRateThreshold` | 50% |
-| `slowCallDuration` | 2s |
-| `waitDurationInOpenState` | 5s |
-| `permittedNumberOfCallsInHalfOpenState` | 3 |
+Исходы в окне:
 
-Что считается исходом:
+- **failure** — HTTP ≥ 500, таймаут, ошибка соединения. 4xx не failure: зависимость ответила.
+- **slow** — длительность ≥ `slowCallDuration`, в том числе при 200 и 4xx. Один вызов может быть и failure, и slow.
+- **rejected** — Open или half-open без свободного бюджета; exchange не выполняется.
 
-- **failure** — HTTP ≥ 500, таймаут, connect error. 4xx не failure (зависимость ответила).
-- **slow** — длительность ≥ `slowCallDuration`, в том числе у 200 и у 4xx. Слот может быть и failure, и slow.
-- **rejected** — Open / half-open без свободного пробного бюджета; downstream не вызывается.
+Изоляция — по имени команды (`payment`, `catalog`) на атрибуте WebClient-запроса, не по хосту. Payment может быть Open при Closed у catalog.
 
-Изоляция — по **имени команды** (`payment`, `catalog`) на атрибуте WebClient-запроса, не «весь хост». Один медленный payment не открывает catalog.
-
-Состояние локальное на процесс. N реплик = N автоматов и N проб в half-open. Демо — по одному инстансу клиента.
+Состояние локальное на процесс: N реплик = N автоматов и N бюджетов проб. В демо — по одному инстансу клиента.
 
 ## Модули
 
@@ -119,7 +134,7 @@ curl -s -X POST http://localhost:8100/control \
 |---|---|
 | `CascadeWithoutBreakerSimulation` | dumb: browse тонет вместе с checkout |
 | `IsolatedWithBreakerSimulation` | guarded: checkout 503 после Open, browse жив |
-| `SideBySideSimulation` | оба клиента сразу — главный демо-сценарий для Grafana |
+| `SideBySideSimulation` | оба клиента сразу — главный сценарий для Grafana |
 | `ErrorTripSimulation` | trip по 5xx, не по latency; catalog остаётся CLOSED |
 
 Параметры JVM (`-D`):
@@ -142,15 +157,14 @@ curl -s -X POST http://localhost:8100/control \
 | `demo_request_duration_seconds{client,endpoint}` | latency своих `/checkout` и `/browse` |
 | `reactor_netty_connection_provider_pending_connections` | очередь за слотом пула |
 
-На дашборде смотреть: state over time, reject/slow rate, **browse p99 dumb vs guarded**, pending acquire.
+На дашборде: state over time, reject/slow rate, **browse p99 dumb vs guarded**, pending acquire.
+![Grafana Dashboard](./docs/grafana.png)
 
 ## Тесты
 
 ```bash
 ./gradlew :circuit-breaker:circuit-breaker-starter:test
 ```
-
-Без `Thread.sleep`: часы подменяются. Покрыты порог до `minimumNumberOfCalls`, open по failure и по slow 200, 4xx не failure, half-open бюджет под конкуренцией, 1/3 → Closed, 2/3 → Open, отмена пробы, in-flight из Closed не ест probe, фильтр в Open не подписывается на `ExchangeFunction`.
 
 ## Порты
 
