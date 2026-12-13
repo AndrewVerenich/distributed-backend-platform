@@ -318,3 +318,134 @@ kafka-consumer-starter
 
   Стек: Kotlin / Spring Boot 3 / Spring Kafka / Avro / Confluent Schema
   Registry / PostgreSQL / Micrometer / Docker Compose / Testcontainers.
+
+state-machine-engine
+  Универсальный движок долговечных процессов. Движок не знает про заказ,
+  оплату или бронь: тип процесса — это определение на Kotlin DSL, Spring-bean.
+  Рантайм один: принять событие, найти процесс, выбрать переход, зафиксировать
+  его. Любой исходящий эффект уходит только через уже готовый
+  outbox-publisher-starter. Прямой send в Kafka из перехода нет.
+
+  Зачем отдельный проект. saga-orchestrator координирует несколько сервисов
+  моделью SEC, его машина — закрытая функция шагов саги.
+  distributed-task-scheduler ставит cron на сервис. booking-reservation
+  держит дедлайн одного места предикатом hold_until. Здесь — жизненный цикл
+  одной сущности: какие события законны, какие данные меняются, какой срок
+  сгорает и какая команда уходит наружу. Определение версии прибито к
+  процессу в момент старта, уже запущенный экземпляр доигрывает свой граф.
+
+  Переход — одна транзакция PostgreSQL:
+
+    UPDATE process
+       SET state = :next, data = :data, version = version + 1
+     WHERE id = :id AND state = :expected AND version = :version
+    INSERT transition_log
+    INSERT/UPDATE process_timer
+    INSERT process_inbox (process_id, event_key)   -- конфликт = no-op
+    INSERT outbox
+
+  Ноль строк в UPDATE — переход не взяли, outbox не пишется. В outbox
+  partitioning_key = processId, idempotency_key = transitionId, type = имя
+  эффекта. Debezium публикует как в transactional-outbox-engine. Ответ
+  участника возвращается событием и снова проходит через движок.
+
+  Таймер — строка process_timer, рождается в той же транзакции, что и вход
+  в состояние. Поллер внутри движка, несколько инстансов:
+
+    SELECT ... FROM process_timer
+     WHERE status = 'ARMED' AND fire_at <= now()
+     FOR UPDATE SKIP LOCKED
+
+  now() берётся у PostgreSQL. Срабатывание — обычное событие машины.
+  Условный UPDATE по expected_state решает гонку с реальным событием:
+  оплата успела — таймаут не находит состояние. Уход из состояния гасит его
+  timeout, remind и незавершённый retry. stay() состояние не меняет и эти
+  таймеры не перезаводит. Упавший тик оставляет строку ARMED.
+
+  DSL, первая версия:
+
+    machine<Order>("order", version = 1) {
+      correlate { it.orderId }
+      eventKey { it.eventId }
+      invariant { amount >= 0 }
+      initial("CREATED")
+      terminal("COMPLETED", "CANCELLED", "EXPIRED")
+
+      state("AWAITING_PAYMENT") {
+        entry {
+          effect("order.payment-requested") {
+            onSuccess("PaymentCaptured")
+            onFailure("PaymentFailed")
+          }
+        }
+        timeout(after = 15.minutes) { go("EXPIRED"); effect("...") }
+        at { data.reserveUntil } { go("EXPIRED") }
+        remind(every = 5.minutes, limit = 2) {
+          stay()
+          effect("notification.payment-reminder")
+        }
+        on("PaymentCaptured") {
+          guard { event.amount == data.amount }
+          assign { copy(paidAmount = event.amount) }
+          go("PAID")
+        }
+        on("PaymentCaptured") {
+          otherwise()
+          stay()
+          effect("notification.amount-mismatch")
+        }
+      }
+    }
+
+  Смысл функций:
+    - initial / terminal — старт и состояния без исходящих рёбер;
+    - assign — данные процесса в той же транзакции, что и смена состояния;
+    - invariant — проверка после перехода, нарушение откатывает всё,
+      включая таймер и outbox;
+    - guard / otherwise — одно событие, несколько исходов по данным;
+      у события одна otherwise, охраны не пересекаются;
+    - stay — внутренний переход: история пишется, состояние и его дедлайны
+      остаются;
+    - entry — эффект и таймеры состояния, общие для всех входящих рёбер;
+    - timeout — дедлайн пребывания; at — абсолютный срок из данных;
+    - remind — не больше limit внутренних событий, пока процесс в состоянии;
+    - effect.onSuccess / onFailure — какими событиями участник закрывает
+      команду; ответ принимается только в состоянии, где команда ушла,
+      и только с её transitionId;
+    - retry(max, backoff) на эффекте — остаться в состоянии, поднять
+      попытку, короткий таймер, новая команда со своим transitionId;
+      после последней неудачи применяется onFailure;
+    - correlate / eventKey — как входящее сообщение находит процесс
+      и какой ключ делает повтор no-op.
+
+  Старт определения проверяет граф: один initial, terminal без рёбер, всякий
+  go() указывает на известное состояние, у каждого effect названы ответы.
+
+  Входящий путь сам себе inbox: process_inbox пишется в транзакции перехода.
+  Повтор Kafka с тем же eventKey не двигает состояние и не пишет второй
+  outbox. kafka-consumer-starter для этого не нужен.
+
+  Демо — процесс заказа и стабы участников, которые читают outbox и
+  отвечают событием. Два экземпляра:
+    1) PaymentCaptured с верной суммой до дедлайна → PAID, таймеры сняты,
+       fulfillment-requested;
+    2) тишина → PaymentTimeout → EXPIRED, inventory-released.
+  Отдельно: неверная сумма (stay + уведомление), падения fulfillment
+  с retry, затем успех или onFailure, дубль eventKey, смерть процесса
+  сразу после коммита — команда всё равно уезжает из WAL. Компенсация
+  в демо — обычное состояние определения, не возможность движка.
+  API: старт процесса, приём события, чтение состояния, данных, вооружённых
+  таймеров и transition_log. Метрики: переходы, отклонённые события,
+  fired/cancelled таймеры.
+
+  Не в первой версии: отложенная очередь событий до подходящего состояния,
+  вложенные состояния, параллельные регионы. Заказ, оплата и дедлайн
+  собираются без них.
+
+  Модули: state-machine-model, state-machine-engine (DSL, рантайм, таймеры,
+  PostgreSQL), demo-order + стабы участников. Outbox — зависимость на
+  outbox-publisher-starter, свою таблицу и Debezium не пишем.
+
+  Стек: Kotlin / Spring Boot 3 (WebFlux, R2DBC) / PostgreSQL / Debezium /
+  Kafka / переиспользование outbox-publisher-starter / Micrometer /
+  Prometheus / Grafana / Docker Compose.
