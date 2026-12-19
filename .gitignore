@@ -9,6 +9,7 @@ bin
 logs
 out
 gen
+.cursor
 docs/index.html
 docs/index.pdf
 
